@@ -102,6 +102,34 @@ struct CrashContextMessage {
     _trailer: MachMsgTrailer,
 }
 
+impl CrashContextMessage {
+    /// Checks that a received message has the layout sent by [`Client`], with
+    /// 4 send rights and no reply port
+    fn is_valid(&self) -> bool {
+        let is_send_right = |desc: &MachMsgPortDescriptor| {
+            desc.__type == msg::MACH_MSG_PORT_DESCRIPTOR as u8
+                // MACH_MSG_TYPE_PORT_SEND, the received form of a send right
+                && desc.disposition == msg::MACH_MSG_TYPE_MOVE_SEND as u8
+        };
+
+        let (bits, size, reply_port, count) = (
+            self.head.bits,
+            self.head.size,
+            self.head.remote_port,
+            self.body.descriptor_count,
+        );
+
+        bits & msg::MACH_MSGH_BITS_COMPLEX != 0
+            && size as usize == std::mem::size_of::<Self>() - std::mem::size_of::<MachMsgTrailer>()
+            && reply_port == port::MACH_PORT_NULL
+            && count == 4
+            && is_send_right(&self.task)
+            && is_send_right(&self.crash_thread)
+            && is_send_right(&self.handler_thread)
+            && is_send_right(&self.ack_port)
+    }
+}
+
 const FLAG_HAS_EXCEPTION: u32 = 0x1;
 const FLAG_HAS_SUBCODE: u32 = 0x2;
 
@@ -371,6 +399,14 @@ impl Server {
                 return Err(Error::Message(ret));
             }
 
+            // Anyone can send to our port, so make sure the message actually
+            // carries the rights we expect before handing them out, otherwise
+            // they would be names chosen by the sender.
+            if !crash_ctx_msg.is_valid() {
+                msg::mach_msg_destroy(((&mut crash_ctx_msg.head) as *mut MachMsgHeader).cast());
+                return Err(Error::Message(msg::MACH_RCV_INVALID_TYPE));
+            }
+
             // Reconstruct a crash context from the message we received
             let exception = if crash_ctx_msg.flags & FLAG_HAS_EXCEPTION != 0 {
                 Some(crate::ExceptionInfo {
@@ -568,12 +604,98 @@ impl Drop for AckReceiver {
 
 #[cfg(test)]
 mod tests {
-    use super::{Server, kern_return_t, port};
+    use super::{
+        CrashContextMessage, Error, MachMsgBody, MachMsgHeader, MachMsgPortDescriptor,
+        MachMsgTrailer, Server, kern_return_t, port,
+    };
     use mach2::{
         kern_return::{KERN_INVALID_NAME, KERN_SUCCESS},
+        mach_port, message as msg,
         traps::mach_task_self,
     };
-    use std::ffi::CString;
+    use std::{ffi::CString, time::Duration};
+
+    #[test]
+    fn server_rejects_malformed_message() {
+        let name = CString::new(format!("crash-context.malformed.{}", std::process::id()))
+            .expect("invalid service name");
+        let mut server = Server::create(&name).expect("failed to create server");
+        let task = unsafe { mach_task_self() };
+        let server_port = server.port;
+        let mut references = 0;
+
+        unsafe {
+            // A port the server process holds a send right to, which a
+            // malicious sender would like to see released
+            let mut victim = 0;
+            assert_eq!(
+                mach_port::mach_port_allocate(task, port::MACH_PORT_RIGHT_RECEIVE, &mut victim),
+                KERN_SUCCESS
+            );
+            assert_eq!(
+                mach_port::mach_port_insert_right(
+                    task,
+                    victim,
+                    victim,
+                    msg::MACH_MSG_TYPE_MAKE_SEND
+                ),
+                KERN_SUCCESS
+            );
+
+            // A simple message laid out like a crash context, so the kernel
+            // copies the "descriptors" verbatim, without translating any rights
+            let descriptor = || MachMsgPortDescriptor::new(victim, msg::MACH_MSG_TYPE_MOVE_SEND);
+            let mut bogus = CrashContextMessage {
+                head: MachMsgHeader {
+                    bits: msg::MACH_MSG_TYPE_MAKE_SEND,
+                    size: std::mem::size_of::<CrashContextMessage>() as u32
+                        - std::mem::size_of::<MachMsgTrailer>() as u32,
+                    remote_port: server_port,
+                    local_port: port::MACH_PORT_NULL,
+                    voucher_port: port::MACH_PORT_NULL,
+                    id: 0,
+                },
+                body: MachMsgBody {
+                    descriptor_count: 4,
+                },
+                task: descriptor(),
+                crash_thread: descriptor(),
+                handler_thread: descriptor(),
+                ack_port: descriptor(),
+                flags: 0,
+                exception_kind: 0,
+                exception_code: 0,
+                exception_subcode: 0,
+                _trailer: MachMsgTrailer { kind: 0, size: 8 },
+            };
+            assert_eq!(
+                msg::mach_msg(
+                    ((&mut bogus.head) as *mut MachMsgHeader).cast(),
+                    msg::MACH_SEND_MSG | msg::MACH_SEND_TIMEOUT,
+                    bogus.head.size,
+                    0,
+                    port::MACH_PORT_NULL,
+                    1000,
+                    port::MACH_PORT_NULL,
+                ),
+                msg::MACH_MSG_SUCCESS
+            );
+
+            assert!(matches!(
+                server.try_recv_crash_context(Some(Duration::from_secs(1))),
+                Err(Error::Message(msg::MACH_RCV_INVALID_TYPE))
+            ));
+
+            assert_eq!(
+                mach_port_get_refs(task, victim, port::MACH_PORT_RIGHT_SEND, &mut references),
+                KERN_SUCCESS
+            );
+            assert_eq!(references, 1);
+
+            mach_port::mach_port_deallocate(task, victim);
+            mach_port::mach_port_mod_refs(task, victim, port::MACH_PORT_RIGHT_RECEIVE, -1);
+        }
+    }
 
     #[test]
     fn server_drop_releases_receive_right() {
