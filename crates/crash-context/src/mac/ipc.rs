@@ -183,10 +183,89 @@ macro_rules! msg {
     }};
 }
 
+/// A send right owned by the current task, released on drop
+struct OwnedSendRight(port::mach_port_t);
+
+impl OwnedSendRight {
+    /// # Safety
+    ///
+    /// The caller must own a send right for `name`, which must be considered
+    /// transferred to the returned value.
+    unsafe fn from_raw(name: port::mach_port_t) -> Self {
+        Self(name)
+    }
+
+    fn as_raw(&self) -> port::mach_port_t {
+        self.0
+    }
+
+    /// Moves into a raw value without releasing it.
+    fn into_raw(self) -> port::mach_port_t {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for OwnedSendRight {
+    fn drop(&mut self) {
+        // SAFETY: syscall
+        unsafe {
+            mach_port::mach_port_deallocate(mach_task_self(), self.0);
+        }
+    }
+}
+
+/// A receive right owned by the current task, released on drop
+struct OwnedReceiveRight(port::mach_port_t);
+
+impl OwnedReceiveRight {
+    /// # Safety
+    ///
+    /// The caller must own a receive right for `name`, which is transferred
+    /// to the returned value.
+    unsafe fn from_raw(name: port::mach_port_t) -> Self {
+        Self(name)
+    }
+
+    fn as_raw(&self) -> port::mach_port_t {
+        self.0
+    }
+}
+
+impl Drop for OwnedReceiveRight {
+    fn drop(&mut self) {
+        // SAFETY: syscall
+        unsafe {
+            // Not using mach_port_destruct, associated send rights should be in their
+            // own OwnedSendRight wrapper.
+            mach_port::mach_port_mod_refs(
+                mach_task_self(),
+                self.0,
+                port::MACH_PORT_RIGHT_RECEIVE,
+                -1,
+            );
+        }
+    }
+}
+
+/// Get a send right to the bootstrap port of the current task
+fn task_bootstrap_port() -> Result<OwnedSendRight, Error> {
+    // SAFETY: syscall.
+    unsafe {
+        let mut task_bootstrap_port = 0;
+        kern!(task::task_get_special_port(
+            mach_task_self(),
+            TASK_BOOTSTRAP_PORT,
+            &mut task_bootstrap_port
+        ));
+
+        Ok(OwnedSendRight::from_raw(task_bootstrap_port))
+    }
+}
+
 /// Sends a [`CrashContext`] from a crashing process to another process running
 /// a [`Server`] with the same name
 pub struct Client {
-    port: port::mach_port_t,
+    port: OwnedSendRight,
 }
 
 impl Client {
@@ -198,24 +277,19 @@ impl Client {
     /// The specified port is not available for some reason, if you expect the
     /// port to be created you can retry this function until it connects.
     pub fn create(name: &CStr) -> Result<Self, Error> {
-        // SAFETY: syscalls. The user has no invariants to uphold, hence the
-        // unsafe not being on the function as a whole
+        let task_bootstrap_port = task_bootstrap_port()?;
+        // SAFETY: syscalls.
         unsafe {
-            let mut task_bootstrap_port = 0;
-            kern!(task::task_get_special_port(
-                mach_task_self(),
-                TASK_BOOTSTRAP_PORT,
-                &mut task_bootstrap_port
-            ));
-
             let mut port = 0;
             kern!(bootstrap::bootstrap_look_up(
-                task_bootstrap_port,
+                task_bootstrap_port.as_raw(),
                 name.as_ptr(),
                 &mut port
             ));
 
-            Ok(Self { port })
+            Ok(Self {
+                port: OwnedSendRight::from_raw(port),
+            })
         }
     }
 
@@ -266,7 +340,7 @@ impl Client {
                     // We don't send the trailer, that's added by the kernel
                     size: std::mem::size_of::<CrashContextMessage>() as u32
                         - std::mem::size_of::<MachMsgTrailer>() as u32,
-                    remote_port: self.port,
+                    remote_port: self.port.as_raw(),
                     local_port: port::MACH_PORT_NULL,
                     voucher_port: port::MACH_PORT_NULL,
                     id: 0,
@@ -280,7 +354,10 @@ impl Client {
                     ctx.handler_thread,
                     msg::MACH_MSG_TYPE_COPY_SEND,
                 ),
-                ack_port: MachMsgPortDescriptor::new(ack_port.port, msg::MACH_MSG_TYPE_COPY_SEND),
+                ack_port: MachMsgPortDescriptor::new(
+                    ack_port.send.as_raw(),
+                    msg::MACH_MSG_TYPE_COPY_SEND,
+                ),
                 flags,
                 exception_kind,
                 exception_code,
@@ -328,7 +405,7 @@ pub struct ReceivedCrashContext {
 
 /// Receives a [`CrashContext`] from another process
 pub struct Server {
-    port: port::mach_port_t,
+    port: OwnedReceiveRight,
 }
 
 impl Server {
@@ -338,28 +415,23 @@ impl Server {
     ///
     /// We fail to acquire the bootstrap port, or fail to register the service.
     pub fn create(name: &CStr) -> Result<Self, Error> {
-        // SAFETY: syscalls. Again, the caller has no invariants to uphold, so
-        // the entire function is not marked as unsafe
+        let task_bootstrap_port = task_bootstrap_port()?;
+        // SAFETY: syscalls.
         unsafe {
-            let mut task_bootstrap_port = 0;
-            kern!(task::task_get_special_port(
-                mach_task_self(),
-                TASK_BOOTSTRAP_PORT,
-                &mut task_bootstrap_port
-            ));
-
             let mut port = 0;
             // Note that Breakpad uses bootstrap_register instead of this function as
             // MacOS 10.5 apparently deprecated bootstrap_register and then provided
             // bootstrap_check_in, but broken. However, 10.5 had its most recent update
             // over 13 years ago, and is not supported by Apple, so why should we?
             kern!(bootstrap::bootstrap_check_in(
-                task_bootstrap_port,
+                task_bootstrap_port.as_raw(),
                 name.as_ptr(),
                 &mut port,
             ));
 
-            Ok(Self { port })
+            Ok(Self {
+                port: OwnedReceiveRight::from_raw(port),
+            })
         }
     }
 
@@ -381,14 +453,14 @@ impl Server {
         // entire function is not marked unsafe.
         unsafe {
             let mut crash_ctx_msg: CrashContextMessage = std::mem::zeroed();
-            crash_ctx_msg.head.local_port = self.port;
+            crash_ctx_msg.head.local_port = self.port.as_raw();
 
             let ret = msg::mach_msg(
                 ((&mut crash_ctx_msg.head) as *mut MachMsgHeader).cast(),
                 msg::MACH_RCV_MSG | msg::MACH_RCV_TIMEOUT,
                 0,
                 std::mem::size_of::<CrashContextMessage>() as u32,
-                self.port,
+                self.port.as_raw(),
                 timeout.map(|t| t.as_millis() as u32).unwrap_or_default(),
                 port::MACH_PORT_NULL,
             );
@@ -400,12 +472,23 @@ impl Server {
             }
 
             // Anyone can send to our port, so make sure the message actually
-            // carries the rights we expect before handing them out, otherwise
-            // they would be names chosen by the sender.
+            // carries the rights we expect before we take ownership of them,
+            // otherwise we would be releasing names chosen by the sender.
             if !crash_ctx_msg.is_valid() {
                 msg::mach_msg_destroy(((&mut crash_ctx_msg.head) as *mut MachMsgHeader).cast());
                 return Err(Error::Message(msg::MACH_RCV_INVALID_TYPE));
             }
+
+            // Transfer ownership as soon as possible to avoid leaks if anything goes wrong
+            let task = OwnedSendRight::from_raw(crash_ctx_msg.task.name);
+            let crash_thread = OwnedSendRight::from_raw(crash_ctx_msg.crash_thread.name);
+            let handler_thread = OwnedSendRight::from_raw(crash_ctx_msg.handler_thread.name);
+            let ack_port = OwnedSendRight::from_raw(crash_ctx_msg.ack_port.name);
+
+            // Translate the task to a pid so the user doesn't have to do it
+            // since there is not a binding available in libc/mach/mach2 for it
+            let mut pid = 0;
+            kern!(pid_for_task(task.as_raw(), &mut pid));
 
             // Reconstruct a crash context from the message we received
             let exception = if crash_ctx_msg.flags & FLAG_HAS_EXCEPTION != 0 {
@@ -419,24 +502,20 @@ impl Server {
                 None
             };
 
+            // The caller takes ownership of these rights
             let crash_context = CrashContext {
-                task: crash_ctx_msg.task.name,
-                thread: crash_ctx_msg.crash_thread.name,
-                handler_thread: crash_ctx_msg.handler_thread.name,
+                task: task.into_raw(),
+                thread: crash_thread.into_raw(),
+                handler_thread: handler_thread.into_raw(),
                 exception,
             };
-
-            // Translate the task to a pid so the user doesn't have to do it
-            // since there is not a binding available in libc/mach/mach2 for it
-            let mut pid = 0;
-            kern!(pid_for_task(crash_ctx_msg.task.name, &mut pid));
-            let ack_port = crash_ctx_msg.ack_port.name;
 
             // Provide a way for the user to tell the client when they are done
             // processing the crash context, unless the specified port was not
             // set or somehow died immediately
+            let ack_name = ack_port.as_raw();
             let acker = Acknowledger {
-                port: (ack_port != port::MACH_PORT_DEAD && ack_port != port::MACH_PORT_NULL)
+                port: (ack_name != port::MACH_PORT_DEAD && ack_name != port::MACH_PORT_NULL)
                     .then_some(ack_port),
             };
 
@@ -449,25 +528,11 @@ impl Server {
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        // SAFETY: syscall
-        unsafe {
-            mach_port::mach_port_mod_refs(
-                mach_task_self(),
-                self.port,
-                port::MACH_PORT_RIGHT_RECEIVE,
-                -1,
-            );
-        }
-    }
-}
-
 /// Used by a process running the [`Server`] to send a response back to the
 /// [`Client`] that sent a [`CrashContext`] after it has finished
 /// processing.
 pub struct Acknowledger {
-    port: Option<port::mach_port_t>,
+    port: Option<OwnedSendRight>,
 }
 
 impl Acknowledger {
@@ -477,7 +542,7 @@ impl Acknowledger {
     ///
     /// We fail to send the ack to the port created in the [`Client`] process
     pub fn send_ack(&mut self, ack: u32, timeout: Option<Duration>) -> Result<(), Error> {
-        if let Some(port) = self.port {
+        if let Some(port) = &self.port {
             // SAFETY: syscalls. The caller has no invariants to uphold, so the
             // entire function is not marked unsafe.
             unsafe {
@@ -486,7 +551,7 @@ impl Acknowledger {
                         bits: msg::MACH_MSG_TYPE_COPY_SEND,
                         size: std::mem::size_of::<AcknowledgementMessage>() as u32
                             - std::mem::size_of::<MachMsgTrailer>() as u32,
-                        remote_port: port,
+                        remote_port: port.as_raw(),
                         local_port: port::MACH_PORT_NULL,
                         voucher_port: port::MACH_PORT_NULL,
                         id: 0,
@@ -517,7 +582,9 @@ impl Acknowledger {
 /// Used by [`Sender::send_crash_context`] to create a port to receive the
 /// external process's response to sending a [`CrashContext`]
 struct AckReceiver {
-    port: port::mach_port_t,
+    recv: OwnedReceiveRight,
+    /// Send right on the same port name, to be copied to the [`Server`]
+    send: OwnedSendRight,
 }
 
 impl AckReceiver {
@@ -539,6 +606,7 @@ impl AckReceiver {
                 port::MACH_PORT_RIGHT_RECEIVE,
                 &mut port
             ));
+            let recv = OwnedReceiveRight::from_raw(port);
 
             kern!(mach_port::mach_port_insert_right(
                 mach_task_self(),
@@ -547,7 +615,10 @@ impl AckReceiver {
                 msg::MACH_MSG_TYPE_MAKE_SEND
             ));
 
-            Ok(Self { port })
+            Ok(Self {
+                recv,
+                send: OwnedSendRight::from_raw(port),
+            })
         }
     }
 
@@ -569,7 +640,7 @@ impl AckReceiver {
                     bits: 0,
                     size: std::mem::size_of::<AcknowledgementMessage>() as u32,
                     remote_port: port::MACH_PORT_NULL,
-                    local_port: self.port,
+                    local_port: self.recv.as_raw(),
                     voucher_port: port::MACH_PORT_NULL,
                     id: 0,
                 },
@@ -583,7 +654,7 @@ impl AckReceiver {
                 msg::MACH_RCV_MSG | msg::MACH_RCV_TIMEOUT,
                 0,
                 ack.head.size,
-                self.port,
+                self.recv.as_raw(),
                 timeout.map(|t| t.as_millis() as u32).unwrap_or_default(),
                 port::MACH_PORT_NULL
             ));
@@ -593,19 +664,10 @@ impl AckReceiver {
     }
 }
 
-impl Drop for AckReceiver {
-    fn drop(&mut self) {
-        // SAFETY: syscall
-        unsafe {
-            mach_port::mach_port_deallocate(mach_task_self(), self.port);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CrashContextMessage, Error, MachMsgBody, MachMsgHeader, MachMsgPortDescriptor,
+        AckReceiver, CrashContextMessage, Error, MachMsgBody, MachMsgHeader, MachMsgPortDescriptor,
         MachMsgTrailer, Server, kern_return_t, port,
     };
     use mach2::{
@@ -621,7 +683,7 @@ mod tests {
             .expect("invalid service name");
         let mut server = Server::create(&name).expect("failed to create server");
         let task = unsafe { mach_task_self() };
-        let server_port = server.port;
+        let server_port = server.port.as_raw();
         let mut references = 0;
 
         unsafe {
@@ -703,7 +765,7 @@ mod tests {
             .expect("invalid service name");
         let server = Server::create(&name).expect("failed to create server");
         let task = unsafe { mach_task_self() };
-        let port = server.port;
+        let port = server.port.as_raw();
         let mut references = 0;
 
         assert_eq!(
@@ -721,6 +783,37 @@ mod tests {
 
         drop(server);
 
+        assert_eq!(
+            unsafe {
+                mach_port_get_refs(task, port, port::MACH_PORT_RIGHT_RECEIVE, &mut references)
+            },
+            KERN_INVALID_NAME
+        );
+    }
+
+    #[test]
+    fn ack_receiver_drop_releases_port_name() {
+        let receiver = unsafe { AckReceiver::new() }.expect("failed to create ack receiver");
+        let task = unsafe { mach_task_self() };
+        let port = receiver.recv.as_raw();
+        let mut references = 0;
+
+        assert_eq!(
+            unsafe {
+                mach_port_get_refs(task, port, port::MACH_PORT_RIGHT_RECEIVE, &mut references)
+            },
+            KERN_SUCCESS
+        );
+        assert_eq!(references, 1);
+        assert_eq!(
+            unsafe { mach_port_get_refs(task, port, port::MACH_PORT_RIGHT_SEND, &mut references) },
+            KERN_SUCCESS
+        );
+        assert_eq!(references, 1);
+
+        drop(receiver);
+
+        // KERN_INVALID_NAME only happens if *all* rights have been dropped.
         assert_eq!(
             unsafe {
                 mach_port_get_refs(task, port, port::MACH_PORT_RIGHT_RECEIVE, &mut references)
